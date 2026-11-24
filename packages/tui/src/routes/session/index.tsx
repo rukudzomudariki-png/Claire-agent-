@@ -24,14 +24,7 @@ import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner, SPINNER_FRAMES } from "../../component/spinner"
 import { PatchDiff } from "../../component/patch-diff"
 import { useTheme, useThemes } from "../../context/theme"
-import {
-  BoxRenderable,
-  ScrollBoxRenderable,
-  addDefaultParsers,
-  TextAttributes,
-  RGBA,
-  MouseEvent,
-} from "@opentui/core"
+import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA, MouseEvent } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
 import {
   mediaHashFromUri,
@@ -136,6 +129,7 @@ import { SessionGroupView } from "./group-view"
 import { useEntryAnchor } from "./anchor-view"
 import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
+import { useSharedTicker } from "../../util/shared-ticker"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -146,7 +140,9 @@ const NAVIGATION_SLACK_ID = "session-navigation-slack"
 const BACKGROUND_TOOL_HINT_DELAY = 3_000
 
 // Budgets count rendered entries (see mount-budget.ts); a collapsed group costs one.
-// The tail comfortably overfills a tall viewport; older rows mount as the reader approaches them.
+// Tail-first choice: mount only the newest 40 rows on open so inactive tabs stay cheap
+// to tear down, then backfill 60 rows per step as the reader approaches the top.
+// Under 500 rows the full transcript stays mounted without a virtualizer.
 const TRANSCRIPT_TAIL_ROWS = 40
 const TRANSCRIPT_BACKFILL_CHUNK = 60
 
@@ -180,14 +176,27 @@ export function Session(props: {
   const promptRef = usePromptRef()
   const session = createMemo(() => data.session.get(route.sessionID))
   const messages = () => data.session.message.list(route.sessionID)
-  const messageIndexes = createMemo(() => new Map(messages().map((message, index) => [message.id, index])))
-  const legacy = createMemo(() => SessionTurn.legacy(messages()))
-  const messagesBeforeRevert = () => {
+  // Single source for the visible transcript: everything before the revert boundary.
+  // The lazy index Map below is the only derived lookup and is rebuilt when seq changes.
+  const visibleMessages = createMemo(() => {
     const messageID = session()?.revert?.messageID
-    if (!messageID) return messages()
-    const index = messages().findIndex((message) => message.id === messageID)
-    return index === -1 ? messages() : messages().slice(0, index)
+    const list = messages()
+    if (!messageID) return list
+    const index = list.findIndex((message) => message.id === messageID)
+    return index === -1 ? list : list.slice(0, index)
+  })
+  const indexCache: { seq: string; map: Map<string, number> } = { seq: "", map: new Map() }
+  const messageIndexes = () => {
+    const list = visibleMessages()
+    const seq = `${list.length}:${list[0]?.id ?? ""}:${list[list.length - 1]?.id ?? ""}`
+    if (indexCache.seq !== seq) {
+      indexCache.seq = seq
+      indexCache.map = new Map(list.map((message, index) => [message.id, index]))
+    }
+    return indexCache.map
   }
+  const legacy = createMemo(() => SessionTurn.legacy(messages()))
+  const messagesBeforeRevert = () => visibleMessages()
   const messagesFromRevert = () => {
     const messageID = session()?.revert?.messageID
     if (!messageID) return []
@@ -444,17 +453,18 @@ export function Session(props: {
   const prependHistory = createHistoryPrepend({
     sessionID: () => route.sessionID,
     more: (id) => data.session.message.more(id),
-    loadMore: async (id) => {
+    loadMore: async (id, options) => {
       const beforePublish = () => {
         if (route.sessionID === id) pinAbove()
       }
-      await data.session.message.loadMore(id, { beforePublish })
+      await data.session.message.loadMore(id, { ...options, beforePublish })
+      if (options?.signal?.aborted) return
       await completeGroupBoundary({
         rows,
         messages: () => data.session.message.list(id).length,
         more: () => data.session.message.more(id),
-        loadMore: () => data.session.message.loadMore(id, { beforePublish }),
-        active: () => route.sessionID === id,
+        loadMore: () => data.session.message.loadMore(id, { ...options, beforePublish }),
+        active: () => route.sessionID === id && !options?.signal?.aborted,
       })
     },
     afterLayout,
@@ -1286,7 +1296,9 @@ export function Session(props: {
       },
       run: () => {
         const lastAssistantMessage = messagesBeforeRevert().findLast(
-          (msg) => msg.type === "assistant" || (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
+          (msg) =>
+            msg.type === "assistant" ||
+            (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
         )
         if (!lastAssistantMessage) {
           toast.show({ message: "No assistant messages found", variant: "error" })
@@ -1594,9 +1606,7 @@ export function Session(props: {
                   onMouseOut={() => setLatestHovered(false)}
                   onMouseUp={toBottom}
                 >
-                  <text
-                    fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}
-                  >
+                  <text fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}>
                     Jump to latest ↓
                   </text>
                 </box>
@@ -1642,12 +1652,7 @@ export function Session(props: {
                     }}
                   </Show>
                 </Match>
-                <Match
-                  when={
-                    session() &&
-                    currentLocation.error?.location.directory === session()!.location.directory
-                  }
-                >
+                <Match when={session() && currentLocation.error?.location.directory === session()!.location.directory}>
                   <SessionLocationMissing
                     directory={session()!.location.directory}
                     projectID={session()!.projectID}
@@ -2385,9 +2390,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
         : [],
     ),
   )
-  const themes = useThemes()
   const theme = useTheme()
-  const mode = themes.mode
   const [hover, setHover] = createSignal(false)
   const color = createMemo(() => local.agent.color(data.session.get(ctx.sessionID)?.agent ?? "build"))
   const delivery = createMemo(() => ctx.pendingDelivery(props.message.id))
@@ -2451,8 +2454,8 @@ function UserMessage(props: { message: SessionMessageUser }) {
                   <text fg={theme.text.base}>
                     <span
                       style={{
-                        bg: theme.hue.accent[mode() === "light" ? 300 : 200],
-                        fg: theme.background.raised.base,
+                        bg: theme.background.badge.base,
+                        fg: theme.text.badge.base,
                         bold: true,
                       }}
                     >
@@ -2475,8 +2478,8 @@ function UserMessage(props: { message: SessionMessageUser }) {
                     <text fg={theme.text.base}>
                       <span
                         style={{
-                          bg: theme.hue.accent[mode() === "light" ? 300 : 200],
-                          fg: theme.background.raised.base,
+                          bg: theme.background.badge.base,
+                          fg: theme.text.badge.base,
                           bold: true,
                         }}
                       >
@@ -2561,15 +2564,12 @@ function FreeLimitNotice(props: { message: Pick<SessionMessageAssistant, "error"
 function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
   const theme = useTheme()
   const [seconds, setSeconds] = createSignal(0)
+  const tick = useSharedTicker()
   createEffect(() => {
+    tick()
     const at = props.retry?.at
     if (at === undefined) return
-    const update = () => setSeconds(Math.max(0, Math.ceil((at - Date.now()) / 1_000)))
-    if (update() === 0) return
-    const timer = setInterval(() => {
-      if (update() === 0) clearInterval(timer)
-    }, 1_000)
-    onCleanup(() => clearInterval(timer))
+    setSeconds(Math.max(0, Math.ceil((at - Date.now()) / 1_000)))
   })
   return (
     <Show when={props.retry}>
@@ -2951,9 +2951,7 @@ function BlockTool(props: BlockToolProps) {
               <Show
                 when={props.spinner}
                 fallback={
-                  <text
-                    fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}
-                  >
+                  <text fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}>
                     {title()}
                   </text>
                 }
@@ -3059,6 +3057,7 @@ function ShellDisplay(props: {
   let drainRequested = false
   let cursor = 0
   let wasRunning = false
+  const tick = useSharedTicker(() => backgroundRunning())
   const loadBackgroundOutput = async (drain = false) => {
     if (props.status === "completed" && props.output !== undefined) return
     const id = props.shellID
@@ -3102,6 +3101,8 @@ function ShellDisplay(props: {
   }
   createEffect(() => {
     const running = backgroundRunning()
+    // Shared ticker drives polling; backed off globally when hidden.
+    tick()
     if (!running) {
       if (wasRunning) void loadBackgroundOutput(true)
       wasRunning = false
@@ -3110,8 +3111,6 @@ function ShellDisplay(props: {
     wasRunning = true
     if (props.background && !expanded()) return
     void loadBackgroundOutput()
-    const interval = setInterval(() => void loadBackgroundOutput(), 1_000)
-    onCleanup(() => clearInterval(interval))
   })
   const output = createMemo(() => {
     if (props.status === "streaming") return ""
@@ -3153,11 +3152,7 @@ function ShellDisplay(props: {
           <Show
             when={isRunning()}
             fallback={
-              <text
-                fg={theme.text.base}
-                wrapMode={expanded() ? "word" : "char"}
-                maxHeight={expanded() ? undefined : 2}
-              >
+              <text fg={theme.text.base} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2}>
                 {limitedInput()}
               </text>
             }
@@ -3258,15 +3253,15 @@ function Read(props: ToolProps) {
         Read {pathFormatter.format(stringValue(props.input.path))}
         <Show when={props.input.offset !== undefined || props.input.limit !== undefined}>
           :{finiteNumber(props.input.offset) || 1}-
-          {props.input.limit ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1 : ""}
+          {props.input.limit
+            ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1
+            : ""}
         </Show>
       </InlineTool>
       <For each={loaded()}>
         {(filepath) => (
           <box paddingLeft={3}>
-            <text fg={theme.text.muted}>
-              ↳ Loaded {pathFormatter.format(filepath)}
-            </text>
+            <text fg={theme.text.muted}>↳ Loaded {pathFormatter.format(filepath)}</text>
           </box>
         )}
       </For>
