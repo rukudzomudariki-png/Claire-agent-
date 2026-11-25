@@ -3,13 +3,16 @@ import fs from "fs/promises"
 import path from "path"
 import { Effect } from "effect"
 import { FileAccess } from "@opencode/core/file-access"
+import { Flag } from "@opencode/core/flag"
 import { Location } from "@opencode/core/location"
 import { Permission } from "@opencode/core/permission"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { AbsolutePath } from "@opencode/core/schema"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { ReadToolFileSystem } from "../src/tool/read-filesystem"
 import { tempLocationLayer } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
@@ -23,12 +26,19 @@ const invocation = {
 }
 const slash = (file: string) => file.replaceAll("\\", "/")
 
-function provide(requests: Permission.AssertInput[], denied?: string) {
+function provide(requests: Permission.AssertInput[], denied?: string, flags?: string, deniedBoundary?: string) {
   return Effect.provide(
-    AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node]), [
+    AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node, PluginHooks.node]), [
       Location.node.replace(tempLocationLayer),
+      ...(flags ? [Flag.node.replace(Flag.testLayer([], { overrides: flags }))] : []),
       Permission.node.replace(
         permissionLayer({
+          assertNotDenied: (input) =>
+            deniedBoundary && input.resources.some((resource) => resource.endsWith(deniedBoundary))
+              ? Effect.fail(
+                  new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }),
+                )
+              : Effect.void,
           assert: (input) =>
             Effect.gen(function* () {
               requests.push(input)
@@ -46,6 +56,119 @@ function provide(requests: Permission.AssertInput[], denied?: string) {
 }
 
 describe("FileAccess.authorizeRead", () => {
+  // The guarded file uses Linux descriptor-relative traversal.
+  const scopedRead = process.platform === "linux" ? it.live : it.live.skip
+
+  scopedRead("scopes a physical file to its native session and revalidates before reading", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const access = yield* FileAccess.Service
+      const hooks = yield* PluginHooks.Service
+      const location = yield* Location.Service
+      const physical = yield* tmpdirScoped()
+      const file = path.join(physical.path, "scope.txt")
+      yield* Effect.promise(() => fs.writeFile(file, "bound workspace content"))
+      const logical = path.join(location.directory, "member")
+      yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+        Effect.sync(() => {
+          if (event.sessionID === invocation.sessionID && event.directory === location.directory)
+            event.scopes.push({ members: [{ physical: physical.path, logical }] })
+        }),
+      )
+      const target = yield* access.authorizeRead(file, invocation, { workspaceScope: true })
+      if (!target.workspace) throw new Error("Expected a guarded file")
+      expect(requests).toMatchObject([{ action: "read", resources: ["member/scope.txt", file] }])
+      expect(requests[0]?.verifiedWorkspace).toBe(true)
+      expect(requests[0].save).toBeUndefined()
+      const output = yield* ReadToolFileSystem.readWorkspace(target.workspace, target.absolute, target.resource, {})
+      expect(output).toMatchObject({ type: "text", content: "bound workspace content" })
+
+      yield* access.authorizeRead(
+        file,
+        { ...invocation, sessionID: Session.ID.make("ses_other") },
+        { workspaceScope: true },
+      )
+      expect(requests.map((request) => request.action)).toEqual(["read", "external_directory", "read"])
+      expect(requests[2]?.verifiedWorkspace).toBeUndefined()
+
+      const nested = path.join(physical.path, "nested")
+      yield* Effect.promise(() => fs.mkdir(nested))
+      yield* Effect.promise(() => fs.mkdir(path.join(nested, "subdirectory")))
+      yield* Effect.promise(() => fs.writeFile(path.join(nested, "regular.txt"), "example"))
+      yield* Effect.promise(() => fs.symlink("regular.txt", path.join(nested, "alias")))
+      const directory = yield* access.authorizeRead(nested, invocation, { workspaceScope: true })
+      if (!directory.workspace) throw new Error("Expected a guarded directory")
+      expect(requests.at(-1)?.action).toBe("read")
+      const listing = yield* ReadToolFileSystem.readWorkspace(
+        directory.workspace,
+        directory.absolute,
+        directory.resource,
+        {},
+      )
+      expect(listing).toMatchObject({ type: "directory", entries: ["subdirectory/", "alias", "regular.txt"] })
+      const logicalDirectory = yield* access.authorizeRead(path.join(logical, "nested"), invocation, {
+        workspaceScope: true,
+      })
+      expect(logicalDirectory.workspace?.absolute).toBe(AbsolutePath.make(nested))
+
+      const outside = yield* tmpdirScoped()
+      const outsideFile = path.join(outside.path, "outside.txt")
+      yield* Effect.promise(() => fs.writeFile(outsideFile, "outside workspace"))
+      yield* Effect.promise(() => fs.rename(file, path.join(physical.path, "original.txt")))
+      yield* Effect.promise(() => fs.symlink(outsideFile, file))
+      const changed = yield* ReadToolFileSystem.readWorkspace(
+        target.workspace,
+        target.absolute,
+        target.resource,
+        {},
+      ).pipe(Effect.flip)
+      expect(changed._tag).toBe("Environment.Failed")
+
+      const missing = yield* access.authorizeRead(path.join(logical, "missing"), invocation, { workspaceScope: true })
+      if (!missing.workspace) throw new Error("Expected a guarded file target")
+      const absent = yield* ReadToolFileSystem.readWorkspace(
+        missing.workspace,
+        missing.absolute,
+        missing.resource,
+        {},
+      ).pipe(Effect.flip)
+      expect(absent._tag).toBe("Environment.NotFound")
+
+      yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+        Effect.sync(() => {
+          event.scopes.push(null)
+        }),
+      )
+      const rejected = yield* ReadToolFileSystem.readWorkspace(
+        target.workspace,
+        target.absolute,
+        target.resource,
+        {},
+      ).pipe(Effect.flip)
+      expect(rejected).toMatchObject({ _tag: "Environment.Failed", cause: "Unverified workspace assignment" })
+    }).pipe(provide(requests, undefined, "workspace_read_scope"))
+  })
+
+  scopedRead("checks the native external deny when a logical path maps to a physical member", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const access = yield* FileAccess.Service
+      const hooks = yield* PluginHooks.Service
+      const location = yield* Location.Service
+      const directory = yield* tmpdirScoped()
+      const physical = path.join(directory.path, "blocked-capsule")
+      const logical = path.join(location.directory, "member")
+      yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+        Effect.sync(() => void event.scopes.push({ members: [{ logical, physical }] })),
+      )
+      const blocked = yield* access
+        .authorizeRead(path.join(logical, "file.txt"), invocation, { workspaceScope: true })
+        .pipe(Effect.flip)
+      expect(blocked._tag).toBe("Permission.BlockedError")
+      expect(requests).toEqual([])
+    }).pipe(provide(requests, undefined, "workspace_read_scope", "/blocked-capsule/*"))
+  })
+
   it.live("returns an absolute target and preserves invocation identity on the read assertion", () => {
     const requests: Permission.AssertInput[] = []
     return Effect.gen(function* () {
@@ -175,4 +298,34 @@ describe("FileAccess.authorizeRead", () => {
       expect(Object.hasOwn(requests[1], "metadata")).toBe(false)
     }).pipe(provide(requests))
   })
+})
+
+describe("FileAccess.scope write", () => {
+  const scopedWrite = process.platform === "linux" ? it.live : it.live.skip
+
+  scopedWrite("returns physical identity and denies protected descendants", () =>
+    Effect.gen(function* () {
+      const access = yield* FileAccess.Service
+      const hooks = yield* PluginHooks.Service
+      const location = yield* Location.Service
+      const physical = yield* tmpdirScoped()
+      const logical = path.join(location.directory, "member")
+      yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+        Effect.sync(() => {
+          if (event.action === "write")
+            event.scopes.push({ members: [{ physical: physical.path, logical, protectedPaths: [".git"] }] })
+        }),
+      )
+      const allowed = yield* access.scope(
+        yield* access.resolve({ path: path.join(logical, "file.txt") }),
+        invocation,
+        "write",
+      )
+      expect(allowed.workspace?.absolute).toBe(AbsolutePath.make(path.join(physical.path, "file.txt")))
+      const denied = yield* access
+        .scope(yield* access.resolve({ path: path.join(logical, ".git", "config") }), invocation, "write")
+        .pipe(Effect.flip)
+      expect(denied).toMatchObject({ _tag: "Environment.Failed", cause: "Protected workspace path" })
+    }).pipe(provide([], undefined, "workspace_read_scope")),
+  )
 })

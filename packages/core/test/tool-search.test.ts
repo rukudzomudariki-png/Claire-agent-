@@ -1,7 +1,8 @@
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
+import type { FileHandle } from "node:fs/promises"
 import path from "path"
-import { Effect, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -12,7 +13,9 @@ import { Flag } from "@opencode/core/flag"
 import { Location } from "@opencode/core/location"
 import { FileAccess } from "@opencode/core/file-access"
 import { Permission } from "@opencode/core/permission"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Ripgrep } from "@opencode/core/ripgrep"
+import { ScopedSearch } from "@opencode/core/tool/scoped-search"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { GlobTool } from "@opencode/core/tool/plugin/glob"
@@ -44,19 +47,28 @@ const withTools = <A, E, R>(
   directory: string,
   body: (registry: Tool.Interface) => Effect.Effect<A, E, R>,
   assertions?: Permission.AssertInput[],
+  scoped = false,
+  deniedBoundary?: string,
 ) =>
   Effect.gen(function* () {
     const registry = yield* Tool.Service
     return yield* body(registry)
   }).pipe(
     Effect.provide(
-      AppNodeBuilder.build(LayerNode.group([Tool.node, searchToolsNode]), [
+      AppNodeBuilder.build(LayerNode.group([Tool.node, searchToolsNode, PluginHooks.node, FileAccess.node]), [
         Config.node.replace(Config.testLayer()),
+        ...(scoped ? [Flag.node.replace(Flag.testLayer([], { overrides: "workspace_read_scope" }))] : []),
         Location.node.replace(
           Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(directory) }))),
         ),
         Permission.node.replace(
           permissionLayer({
+            assertNotDenied: (input) =>
+              deniedBoundary && input.resources.some((resource) => resource.endsWith(deniedBoundary))
+                ? Effect.fail(
+                    new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }),
+                  )
+                : Effect.void,
             assert: (input) =>
               Effect.sync(() => {
                 assertions?.push(input)
@@ -305,6 +317,302 @@ describe("search tools", () => {
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
     ),
+  )
+
+  const scopedGrep = process.platform === "linux" ? it.live : it.live.skip
+  scopedGrep("searches a verified physical or logical file through its held descriptor", () =>
+    Effect.gen(function* () {
+      const active = yield* tmpdirScoped()
+      const physical = yield* tmpdirScoped()
+      const outside = yield* tmpdirScoped()
+      const assertions: Permission.AssertInput[] = []
+      const file = path.join(physical.path, "target.txt")
+      yield* Effect.promise(() => fs.writeFile(file, "needle\nneedle\n"))
+      yield* Effect.promise(() => fs.writeFile(path.join(outside.path, "outside.txt"), "needle\n"))
+      yield* withTools(
+        active.path,
+        (registry) =>
+          Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            const logical = path.join(active.path, "member")
+            yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+              Effect.sync(() => {
+                if (event.sessionID === sessionID && event.directory === active.path)
+                  event.scopes.push({ members: [{ physical: physical.path, logical }] })
+              }),
+            )
+            const physicalResult = yield* executeTool(
+              registry,
+              call("grep", { path: file, pattern: "needle", limit: 1 }),
+            )
+            expect(physicalResult).toMatchObject({
+              status: "completed",
+              output: [{ entry: { path: path.relative(active.path, file) }, line: 1 }],
+              metadata: { matches: 1, truncated: true },
+            })
+            const logicalResult = yield* executeTool(
+              registry,
+              call("grep", { path: path.join(logical, "target.txt"), pattern: "needle" }),
+            )
+            expect(logicalResult).toMatchObject({
+              status: "completed",
+              output: [
+                { entry: { path: "member/target.txt" }, line: 1 },
+                { entry: { path: "member/target.txt" }, line: 2 },
+              ],
+            })
+            expect(assertions.map((request) => request.action)).toEqual(["read", "grep", "read", "grep"])
+            expect(assertions[0]).toMatchObject({ resources: ["member/target.txt", file] })
+
+            yield* Effect.promise(() => fs.rename(file, path.join(physical.path, "original.txt")))
+            yield* Effect.promise(() => fs.symlink(path.join(outside.path, "outside.txt"), file))
+            const changed = yield* executeTool(registry, call("grep", { path: file, pattern: "needle" }))
+            expect(changed.status).toBe("error")
+            const directory = yield* executeTool(registry, call("grep", { path: physical.path, pattern: "needle" }))
+            expect(directory).toMatchObject({
+              status: "completed",
+              output: [
+                { entry: { path: path.relative(active.path, path.join(physical.path, "original.txt")) }, line: 1 },
+                { entry: { path: path.relative(active.path, path.join(physical.path, "original.txt")) }, line: 2 },
+              ],
+            })
+            expect(assertions.filter((request) => request.action === "external_directory")).toEqual([])
+          }),
+        assertions,
+        true,
+      )
+    }),
+  )
+
+  scopedGrep("keeps a native external-directory denial effective for a logical scoped file", () =>
+    Effect.gen(function* () {
+      const active = yield* tmpdirScoped()
+      const physical = yield* tmpdirScoped()
+      const assertions: Permission.AssertInput[] = []
+      yield* Effect.promise(() => fs.writeFile(path.join(physical.path, "target.txt"), "needle\n"))
+      yield* withTools(
+        active.path,
+        (registry) =>
+          Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            const logical = path.join(active.path, "member")
+            yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+              Effect.sync(() => void event.scopes.push({ members: [{ physical: physical.path, logical }] })),
+            )
+            const result = yield* executeTool(
+              registry,
+              call("grep", { path: path.join(logical, "target.txt"), pattern: "needle" }),
+            )
+            expect(result.status).toBe("error")
+            expect(assertions).toEqual([])
+          }),
+        assertions,
+        true,
+        `${path.basename(physical.path)}/*`,
+      )
+    }),
+  )
+
+  scopedGrep("searches physical and logical directories without following child symlinks", () =>
+    Effect.gen(function* () {
+      const active = yield* tmpdirScoped()
+      const physical = yield* tmpdirScoped()
+      const outside = yield* tmpdirScoped()
+      const assertions: Permission.AssertInput[] = []
+      yield* Effect.promise(() => fs.mkdir(path.join(physical.path, ".ai")))
+      yield* Effect.promise(() => fs.writeFile(path.join(physical.path, "visible.ts"), "needle\n"))
+      yield* Effect.promise(() => fs.writeFile(path.join(physical.path, ".ai", "nested.ts"), "needle\n"))
+      yield* Effect.promise(() => fs.writeFile(path.join(outside.path, "secret.ts"), "needle\n"))
+      yield* withTools(
+        active.path,
+        (registry) =>
+          Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            const logical = path.join(active.path, "member")
+            yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+              Effect.sync(() => void event.scopes.push({ members: [{ physical: physical.path, logical }] })),
+            )
+            const physicalGrep = yield* executeTool(registry, call("grep", { path: physical.path, pattern: "needle" }))
+            expect(physicalGrep.status).toBe("completed")
+            if (physicalGrep.status === "completed") {
+              expect(physicalGrep.output.map((match: { entry: { path: string } }) => match.entry.path).sort()).toEqual(
+                [path.join(physical.path, ".ai/nested.ts"), path.join(physical.path, "visible.ts")]
+                  .map((file) => path.relative(active.path, file))
+                  .sort(),
+              )
+            }
+            yield* Effect.promise(() => fs.symlink(outside.path, path.join(physical.path, "linked")))
+            const logicalGrep = yield* executeTool(
+              registry,
+              call("grep", { path: path.join(logical, ".ai"), pattern: "needle" }),
+            )
+            expect(logicalGrep).toMatchObject({
+              status: "completed",
+              output: [{ entry: { path: "member/.ai/nested.ts" } }],
+            })
+            const defaultGlob = yield* executeTool(registry, call("glob", { path: logical, pattern: "**/*.ts" }))
+            expect(defaultGlob).toMatchObject({
+              status: "completed",
+              output: [{ path: "member/visible.ts" }],
+            })
+            const hiddenGlob = yield* executeTool(
+              registry,
+              call("glob", { path: physical.path, pattern: "**/*.ts", hidden: true }),
+            )
+            expect(hiddenGlob.status).toBe("completed")
+            if (hiddenGlob.status === "completed")
+              expect(hiddenGlob.output.map((entry: { path: string }) => entry.path).sort()).toEqual(
+                [path.join(physical.path, ".ai/nested.ts"), path.join(physical.path, "visible.ts")]
+                  .map((file) => path.relative(active.path, file))
+                  .sort(),
+              )
+            const invalidGlob = yield* executeTool(registry, call("glob", { path: logical, pattern: "[" }))
+            expect(invalidGlob).toMatchObject({
+              status: "error",
+              error: { message: "Invalid glob in pattern '[': unclosed character class; missing ']'" },
+            })
+            const invalidInclude = yield* executeTool(
+              registry,
+              call("grep", { path: logical, pattern: "needle", include: "[" }),
+            )
+            expect(invalidInclude).toMatchObject({
+              status: "error",
+              error: { message: "Invalid glob in include '[': unclosed character class; missing ']'" },
+            })
+            expect(assertions.every((request) => request.action !== "external_directory")).toBe(true)
+          }),
+        assertions,
+        true,
+      )
+    }),
+  )
+
+  scopedGrep("stops a directory search at a native denial on a nested directory", () =>
+    Effect.gen(function* () {
+      const active = yield* tmpdirScoped()
+      const physical = yield* tmpdirScoped()
+      const assertions: Permission.AssertInput[] = []
+      yield* Effect.promise(() => fs.mkdir(path.join(physical.path, "protected")))
+      yield* Effect.promise(() => fs.writeFile(path.join(physical.path, "protected", "secret.ts"), "needle\n"))
+      yield* withTools(
+        active.path,
+        (registry) =>
+          Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            const logical = path.join(active.path, "member")
+            yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+              Effect.sync(() => void event.scopes.push({ members: [{ physical: physical.path, logical }] })),
+            )
+            const result = yield* executeTool(registry, call("grep", { path: logical, pattern: "needle" }))
+            expect(result.status).toBe("error")
+            expect(assertions.every((request) => request.action !== "external_directory")).toBe(true)
+          }),
+        assertions,
+        true,
+        "/protected/*",
+      )
+    }),
+  )
+
+  scopedGrep("batches guarded descriptors and closes them after each search", () =>
+    Effect.gen(function* () {
+      const active = yield* tmpdirScoped()
+      const physical = yield* tmpdirScoped()
+      const names = Array.from({ length: ScopedSearch.BATCH_SIZE + 1 }, (_, index) => `file-${index}.txt`)
+      yield* Effect.promise(() =>
+        Promise.all(names.map((name) => fs.writeFile(path.join(physical.path, name), "needle\n"))),
+      )
+      yield* withTools(
+        active.path,
+        (registry) =>
+          Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            const access = yield* FileAccess.Service
+            const logical = path.join(active.path, "member")
+            const context = { sessionID, ...toolIdentity, id: Tool.CallID.make("call-batch") }
+            yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+              Effect.sync(() => void event.scopes.push({ members: [{ physical: physical.path, logical }] })),
+            )
+            const target = yield* access.authorizeRead(physical.path, context, { workspaceScope: true })
+            if (!target.workspace) throw new Error("Expected guarded workspace")
+            const sizes: number[] = []
+            const handles: FileHandle[] = []
+            const found = yield* ScopedSearch.files({
+              workspace: target.workspace,
+              requested: physical.path,
+              context,
+              access,
+              limit: names.length,
+              hidden: true,
+              onBatch: (batch) =>
+                Effect.gen(function* () {
+                  sizes.push(batch.length)
+                  handles.push(...batch.map((entry) => entry.file))
+                  yield* Effect.forEach(batch, (entry) => Effect.promise(() => entry.file.stat()), { discard: true })
+                  return batch.map((entry) => entry.relative)
+                }),
+            })
+            expect(sizes).toEqual([ScopedSearch.BATCH_SIZE, 1])
+            expect([...found].sort()).toEqual([...names].sort())
+            expect(
+              (yield* Effect.promise(() => Promise.allSettled(handles.map((file) => file.stat())))).every(
+                (item) => item.status === "rejected",
+              ),
+            ).toBe(true)
+            const result = yield* executeTool(registry, call("grep", { path: physical.path, pattern: "needle" }))
+            expect(result).toMatchObject({ status: "completed", metadata: { matches: names.length, truncated: false } })
+            if (result.status === "completed")
+              expect(result.output.map((match: { entry: { path: string } }) => match.entry.path).sort()).toEqual(
+                names.map((name) => path.relative(active.path, path.join(physical.path, name))).sort(),
+              )
+            const failedHandles: FileHandle[] = []
+            const failed = yield* ScopedSearch.files({
+              workspace: target.workspace,
+              requested: physical.path,
+              context,
+              access,
+              limit: names.length,
+              hidden: true,
+              onBatch: (batch) => {
+                failedHandles.push(...batch.map((entry) => entry.file))
+                return Effect.fail(new Error("batch failed"))
+              },
+            }).pipe(Effect.flip)
+            expect(failed).toMatchObject({ message: "batch failed" })
+            expect(failedHandles).toHaveLength(ScopedSearch.BATCH_SIZE)
+            expect(
+              (yield* Effect.promise(() => Promise.allSettled(failedHandles.map((file) => file.stat())))).every(
+                (item) => item.status === "rejected",
+              ),
+            ).toBe(true)
+            const started = yield* Deferred.make<void>()
+            const cancelledHandles: FileHandle[] = []
+            const pending = yield* ScopedSearch.files({
+              workspace: target.workspace,
+              requested: physical.path,
+              context,
+              access,
+              limit: names.length,
+              hidden: true,
+              onBatch: (batch) =>
+                Effect.sync(() => cancelledHandles.push(...batch.map((entry) => entry.file))).pipe(
+                  Effect.andThen(Deferred.succeed(started, undefined)),
+                  Effect.andThen(Effect.never),
+                ),
+            }).pipe(Effect.forkChild)
+            yield* Deferred.await(started)
+            yield* Fiber.interrupt(pending)
+            expect(cancelledHandles).toHaveLength(ScopedSearch.BATCH_SIZE)
+            expect(
+              (yield* Effect.promise(() => Promise.allSettled(cancelledHandles.map((file) => file.stat())))).every(
+                (item) => item.status === "rejected",
+              ),
+            ).toBe(true)
+          }),
+        undefined,
+        true,
+      )
+    }),
   )
 
   for (const name of ["glob", "grep"] as const) {

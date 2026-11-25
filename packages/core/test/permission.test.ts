@@ -122,6 +122,25 @@ test("Permission.site saves a web URL's site as written, and only the URL itself
     expect(Permission.site(url)).toEqual([])
 })
 
+it.live("honors a native read denial on either resource in a two-alias check", () =>
+  Effect.gen(function* () {
+    const logical = "member/.env"
+    const physical = "/workspace/physical/.env"
+    const allowed = { action: "read", resource: "*", effect: "allow" } as const
+    yield* setup([allowed])
+    const permission = yield* Permission.Service
+    const input = assertion({ resources: [logical, physical] })
+    yield* permission.assert(input)
+
+    for (const resource of [logical, physical, "*"]) {
+      yield* setRules([allowed, { action: "read", resource, effect: "deny" }])
+      const rejected = yield* permission.assert(input).pipe(Effect.flip)
+      expect(rejected).toBeInstanceOf(Permission.BlockedError)
+      expect(yield* permission.list()).toHaveLength(0)
+    }
+  }),
+)
+
 describe("Permission.isActionDenied", () => {
   const rule = (action: string, resource: string, effect: Permission.Rule["effect"]): Permission.Rule => ({
     action,
@@ -265,6 +284,33 @@ describe("Permission.isActionDenied", () => {
 })
 
 describe("Permission", () => {
+  it.effect("keeps verified workspace provenance in evaluation and configured denies first", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "read", resource: "*", effect: "deny" }])
+      const service = yield* Permission.Service
+      const hooks = yield* PluginHooks.Service
+      const seen: Array<boolean | undefined> = []
+      yield* hooks.register("permission", "evaluate", (event) =>
+        Effect.sync(() => {
+          seen.push(event.verifiedWorkspace)
+        }),
+      )
+      const denied = yield* service.assert(assertion({ verifiedWorkspace: true })).pipe(Effect.flip)
+      expect(denied).toBeInstanceOf(Permission.BlockedError)
+      expect(seen).toEqual([])
+      yield* setRules([{ action: "read", resource: "*", effect: "allow" }])
+      yield* service.assert(assertion({ verifiedWorkspace: true }))
+      yield* service.assert(assertion({ id: Permission.ID.create("per_plain") }))
+      expect(seen).toEqual([true, undefined])
+      yield* setRules([])
+      const request = yield* service.ask(
+        assertion({ id: Permission.ID.create("per_guarded"), verifiedWorkspace: true }),
+      )
+      expect(request.effect).toBe("ask")
+      expect(yield* service.get(request.id)).not.toHaveProperty("verifiedWorkspace")
+    }),
+  )
+
   it.effect("returns the evaluated effect and only queues prompts", () =>
     Effect.gen(function* () {
       yield* setup([{ action: "read", resource: "*", effect: "allow" }])

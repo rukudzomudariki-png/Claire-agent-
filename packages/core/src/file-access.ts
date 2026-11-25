@@ -11,6 +11,7 @@ import { EnvironmentPath } from "./environment/path.js"
 import { Flag } from "./flag.js"
 import { Location } from "./location.js"
 import { Permission } from "./permission.js"
+import { PluginHooks } from "./plugin/hooks.js"
 import { Project } from "./project.js"
 import { AbsolutePath } from "./schema.js"
 import type { SessionErrors } from "./session/error.js"
@@ -50,6 +51,15 @@ export interface Target {
   readonly environment: Environment.Interface
   /** The machine the file is on, when it is not on this server. */
   readonly machine?: Environment.ID
+  readonly workspace?: WorkspaceTarget
+}
+
+export interface WorkspaceTarget {
+  readonly root: string
+  readonly relative: string
+  readonly absolute: AbsolutePath
+  readonly resources: readonly string[]
+  readonly verify: () => Effect.Effect<void, Environment.Failed>
 }
 
 export function externalDirectoryRequest(targets: readonly Target[]) {
@@ -79,7 +89,9 @@ export type Invocation = Pick<Tool.Context, "sessionID" | "agent" | "messageID" 
 
 export interface ReadOptions {
   /** A target already authorized by this invocation, used for filename recovery. */
-  readonly siblingOf: Target
+  readonly siblingOf?: Target
+  /** The caller can consume a guarded target without reopening its pathname. */
+  readonly workspaceScope?: boolean
 }
 
 export interface Interface {
@@ -91,6 +103,12 @@ export interface Interface {
   readonly locate: (path: string, base?: Environment.Place) => Effect.Effect<Environment.Place, Environment.Failed>
   /** Resolve a lexical path and its permission resources, without requesting approval. */
   readonly resolve: (input: ResolveInput) => Effect.Effect<Target, Environment.Failed>
+  /** Verify membership for this invocation. Only consume the result through a guarded operation. */
+  readonly scope: (
+    target: Target,
+    context: Invocation,
+    action: "read" | "write" | "shell-cwd",
+  ) => Effect.Effect<Target, Environment.Failed>
   /** Approve external directories in one batch, preserving first-seen resource order. */
   readonly authorizeExternal: (
     targets: readonly Target[],
@@ -130,6 +148,7 @@ const layer = Layer.effect(
     const location = yield* Location.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const permission = yield* Permission.Service
+    const hooks = yield* PluginHooks.Service
     const flags = yield* Flag.Service
     const environments = yield* Environments.Service
 
@@ -309,6 +328,105 @@ const layer = Layer.effect(
       })
     })
 
+    const scope = Effect.fn("FileAccess.scope")(function* (
+      target: Target,
+      context: Invocation,
+      action: "read" | "write" | "shell-cwd",
+    ) {
+      if (
+        process.platform !== "linux" ||
+        target.environment.id !== Environment.localID ||
+        !(yield* flags.enabled("workspace_read_scope"))
+      )
+        return target
+
+      const assignment = Effect.fnUntraced(function* () {
+        const result = yield* hooks.trigger("permission", "experimental.workspace.readScope", {
+          ...Permission.invocation(context),
+          directory: location.directory,
+          action,
+          scopes: [],
+        })
+        if (result.scopes.length === 0) return
+        const scope = result.scopes[0]
+        if (
+          result.scopes.length !== 1 ||
+          !scope ||
+          scope.members.length === 0 ||
+          scope.members.some(
+            (member) =>
+              !path.isAbsolute(member.physical) ||
+              member.physical === "/" ||
+              path.resolve(member.physical) !== member.physical ||
+              path.resolve(member.logical) !== member.logical ||
+              member.logical === location.directory ||
+              !FSUtil.contains(location.directory, member.logical) ||
+              member.protectedPaths?.some(
+                (protectedPath) =>
+                  !protectedPath ||
+                  protectedPath
+                    .split("/")
+                    .some(
+                      (segment) =>
+                        !segment ||
+                        segment === "." ||
+                        segment === ".." ||
+                        segment.includes("\\") ||
+                        segment.includes("\0"),
+                    ),
+              ),
+          )
+        )
+          return yield* new Environment.Failed({ path: target.absolute, cause: "Unverified workspace assignment" })
+
+        const members = scope.members.filter(
+          (member) =>
+            FSUtil.contains(member.physical, target.absolute) || FSUtil.contains(member.logical, target.absolute),
+        )
+        if (members.length > 1)
+          return yield* new Environment.Failed({ path: target.absolute, cause: "Ambiguous workspace assignment" })
+        const member = members[0]
+        if (!member) return
+        return member
+      })
+      const member = yield* assignment()
+      if (!member) return target
+      const selectedRoot = FSUtil.contains(member.physical, target.absolute) ? member.physical : member.logical
+      const relative = path.relative(selectedRoot, target.absolute)
+      if (
+        action === "write" &&
+        member.protectedPaths?.some(
+          (protectedPath) => relative === protectedPath || relative.startsWith(`${protectedPath}/`),
+        )
+      )
+        return yield* new Environment.Failed({ path: target.absolute, cause: "Protected workspace path" })
+      const absolute = AbsolutePath.make(path.join(member.physical, relative))
+      const resource = slash(path.relative(location.directory, path.join(member.logical, relative)))
+      const verify = Effect.fnUntraced(function* () {
+        const current = yield* assignment()
+        if (
+          current?.physical !== member.physical ||
+          current.logical !== member.logical ||
+          JSON.stringify(current.protectedPaths ?? []) !== JSON.stringify(member.protectedPaths ?? [])
+        )
+          return yield* new Environment.Failed({
+            path: target.absolute,
+            cause: "Workspace assignment or policy changed",
+          })
+      })
+      return {
+        ...target,
+        resource,
+        workspace: {
+          root: member.physical,
+          absolute,
+          relative,
+          resources: [resource, slash(absolute)],
+          verify,
+        },
+      }
+    })
+
     const authorizeRead = Effect.fn("FileAccess.authorizeRead")(function* (
       file: string,
       context: Invocation,
@@ -316,19 +434,40 @@ const layer = Layer.effect(
     ) {
       // A local sibling keeps the Location's resolution exactly as without recovery; a machine's candidate has no
       // Location to resolve against, so it takes the machine and the sibling's directory.
-      const siblingPath = options?.siblingOf.environment.path ?? path
+      const siblingOf = options?.siblingOf
+      const siblingPath = siblingOf?.environment.path ?? path
       const base =
-        options === undefined || options.siblingOf.environment.id === environment.id
+        siblingOf === undefined || siblingOf.environment.id === environment.id
           ? undefined
           : {
-              absolute: AbsolutePath.make(siblingPath.dirname(options.siblingOf.absolute)),
-              environment: options.siblingOf.environment,
+              absolute: AbsolutePath.make(siblingPath.dirname(siblingOf.absolute)),
+              environment: siblingOf.environment,
             }
-      const target = yield* resolve({ path: file, base, kind: options ? "file" : undefined })
+      const target: Target = yield* resolve({ path: file, base, kind: siblingOf ? "file" : undefined })
+      const scoped = options?.workspaceScope ? yield* scope(target, context, "read") : target
+      if (scoped.workspace) {
+        const physical =
+          target.absolute === scoped.workspace.absolute ? target : yield* resolve({ path: scoped.workspace.absolute })
+        const external = externalDirectoryRequest([target, physical])
+        if (external)
+          yield* permission.assertNotDenied({
+            action: external.action,
+            resources: external.resources,
+            ...Permission.invocation(context),
+          })
+        const resources = scoped.workspace.resources
+        yield* permission.assert({
+          action: "read",
+          resources,
+          verifiedWorkspace: true,
+          ...Permission.invocation(context),
+        })
+        return scoped
+      }
       const sibling =
-        options !== undefined &&
-        target.environment.id === options.siblingOf.environment.id &&
-        (target.environment.path ?? path).dirname(target.absolute) === siblingPath.dirname(options.siblingOf.absolute)
+        siblingOf !== undefined &&
+        target.environment.id === siblingOf.environment.id &&
+        (target.environment.path ?? path).dirname(target.absolute) === siblingPath.dirname(siblingOf.absolute)
 
       // Filename recovery shares the directory approval, but checks the recovered file's own read rules.
       if (!sibling) yield* authorizeExternal([target], context)
@@ -341,12 +480,12 @@ const layer = Layer.effect(
       return target
     })
 
-    return Service.of({ locate, resolve, authorizeExternal, authorizeRead })
+    return Service.of({ locate, resolve, scope, authorizeExternal, authorizeRead })
   }),
 )
 
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Environment.node, Environments.node, Flag.node, Location.node, Permission.node],
+  deps: [Environment.node, Environments.node, Flag.node, Location.node, Permission.node, PluginHooks.node],
 })

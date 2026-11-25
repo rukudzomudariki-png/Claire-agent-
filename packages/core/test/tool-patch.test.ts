@@ -9,8 +9,10 @@ import { Config } from "@opencode/core/config"
 import { Flag } from "@opencode/core/flag"
 import { Formatter } from "@opencode/core/formatter"
 import { FileMutation } from "@opencode/core/file-mutation"
+import { FileWrite } from "@opencode/core/file-write"
 import { Location } from "@opencode/core/location"
 import { FileAccess } from "@opencode/core/file-access"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Permission } from "@opencode/core/permission"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -31,6 +33,7 @@ const patchToolNode = makeLocationNode({
     Tool.node,
     FileAccess.node,
     FileMutation.node,
+    FileWrite.node,
     Environment.node,
     Formatter.node,
     Location.node,
@@ -52,6 +55,10 @@ let afterEditApproval = (): Effect.Effect<void> => Effect.void
 let formatFile = (_target: string): Effect.Effect<boolean> => Effect.succeed(false)
 
 const permission = permissionLayer({
+  assertNotDenied: (input) =>
+    input.action === denyAction
+      ? Effect.fail(new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }))
+      : Effect.void,
   assert: (input) =>
     Effect.sync(() => {
       assertions.push(input)
@@ -92,6 +99,7 @@ const withTool = <A, E, R>(
   directory: string,
   body: (registry: Tool.Interface) => Effect.Effect<A, E, R>,
   projectDirectory = directory,
+  scoped = false,
 ) => {
   const activeLocation = Layer.succeed(
     Location.Service,
@@ -103,32 +111,38 @@ const withTool = <A, E, R>(
     return yield* body(yield* Tool.Service)
   }).pipe(
     Effect.provide(
-      AppNodeBuilder.build(LayerNode.group([Tool.node, FileAccess.node, FileMutation.node, patchToolNode]), [
-        Environment.node.replace(
-          transformEnvironmentFiles((files) => ({
-            read: (target, range) =>
-              Effect.sync(() => {
-                if (!editApproved) readsBeforeEditApproval++
-              }).pipe(Effect.andThen(files.read(target, range))),
-            remove: (target) => {
-              if (failRemoveTarget && path.basename(target) === failRemoveTarget)
-                return Effect.die("forced remove failure")
-              if (failRemoveErrorTarget && path.basename(target) === failRemoveErrorTarget)
-                return Effect.fail(new Environment.Failed({ path: target, cause: new Error("forced remove failure") }))
-              return files.remove(target)
-            },
-            write: (target, content) => {
-              if (failWriteTarget && path.basename(target) === failWriteTarget)
-                return Effect.fail(new Environment.Failed({ path: target, cause: new Error("forced write failure") }))
-              return files.write(target, content)
-            },
-          })),
-        ),
-        Location.node.replace(activeLocation),
-        Formatter.node.replace(formatter),
-        Permission.node.replace(permission),
-        Config.node.replace(Config.testLayer()),
-      ]),
+      AppNodeBuilder.build(
+        LayerNode.group([Tool.node, FileAccess.node, FileMutation.node, PluginHooks.node, patchToolNode]),
+        [
+          Environment.node.replace(
+            transformEnvironmentFiles((files) => ({
+              read: (target, range) =>
+                Effect.sync(() => {
+                  if (!editApproved) readsBeforeEditApproval++
+                }).pipe(Effect.andThen(files.read(target, range))),
+              remove: (target) => {
+                if (failRemoveTarget && path.basename(target) === failRemoveTarget)
+                  return Effect.die("forced remove failure")
+                if (failRemoveErrorTarget && path.basename(target) === failRemoveErrorTarget)
+                  return Effect.fail(
+                    new Environment.Failed({ path: target, cause: new Error("forced remove failure") }),
+                  )
+                return files.remove(target)
+              },
+              write: (target, content) => {
+                if (failWriteTarget && path.basename(target) === failWriteTarget)
+                  return Effect.fail(new Environment.Failed({ path: target, cause: new Error("forced write failure") }))
+                return files.write(target, content)
+              },
+            })),
+          ),
+          Location.node.replace(activeLocation),
+          Formatter.node.replace(formatter),
+          Permission.node.replace(permission),
+          Config.node.replace(Config.testLayer()),
+          ...(scoped ? [Flag.node.replace(Flag.testLayer([], { overrides: "workspace_read_scope" }))] : []),
+        ],
+      ),
     ),
   )
 }
@@ -154,6 +168,147 @@ const withTempTool = <A, E, R>(body: (directory: string, registry: Tool.Interfac
   })
 
 describe("PatchTool", () => {
+  const scopedPatch = process.platform === "linux" ? it.live : it.live.skip
+
+  scopedPatch("adds and updates a managed member through both aliases while rejecting unsupported hunks", () =>
+    withTempDir((logical) =>
+      withTempDir((physical) => {
+        reset()
+        return withTool(
+          logical.path,
+          (registry) =>
+            Effect.gen(function* () {
+              const hooks = yield* PluginHooks.Service
+              yield* hooks.register("permission", "experimental.workspace.readScope", (event) =>
+                Effect.sync(() => {
+                  if (event.sessionID === sessionID && event.action === "write")
+                    event.scopes.push({
+                      members: [
+                        {
+                          logical: path.join(logical.path, "member"),
+                          physical: physical.path,
+                          protectedPaths: [".git"],
+                        },
+                      ],
+                    })
+                }),
+              )
+              expect(
+                yield* executeTool(
+                  registry,
+                  call("*** Begin Patch\n*** Add File: member/new.txt\n+before\n*** End Patch"),
+                ),
+              ).toMatchObject({
+                status: "completed",
+              })
+              expect(yield* Effect.promise(() => fs.readFile(path.join(physical.path, "new.txt"), "utf8"))).toBe(
+                "before\n",
+              )
+              expect(assertions).toMatchObject([
+                {
+                  action: "edit",
+                  resources: ["member/new.txt", path.join(physical.path, "new.txt")],
+                },
+              ])
+              expect(assertions[0]?.verifiedWorkspace).toBeUndefined()
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    `*** Begin Patch\n*** Update File: ${path.join(physical.path, "new.txt")}\n@@\n-before\n+after\n*** End Patch`,
+                    "call-physical",
+                  ),
+                ),
+              ).toMatchObject({ status: "completed" })
+              expect(yield* Effect.promise(() => fs.readFile(path.join(physical.path, "new.txt"), "utf8"))).toBe(
+                "after\n",
+              )
+              denyAction = "read"
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Update File: member/new.txt\n@@\n-after\n+denied\n*** End Patch",
+                    "call-denied",
+                  ),
+                ),
+              ).toMatchObject({ status: "error" })
+              denyAction = undefined
+              expect(yield* Effect.promise(() => fs.readFile(path.join(physical.path, "new.txt"), "utf8"))).toBe(
+                "after\n",
+              )
+              denyAction = "edit"
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Update File: member/new.txt\n@@\n-after\n+denied\n*** End Patch",
+                    "call-edit-denied",
+                  ),
+                ),
+              ).toMatchObject({ status: "error" })
+              denyAction = undefined
+              expect(yield* Effect.promise(() => fs.readFile(path.join(physical.path, "new.txt"), "utf8"))).toBe(
+                "after\n",
+              )
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Add File: member/other.txt\n+other\n*** Delete File: member/new.txt\n*** End Patch",
+                    "call-delete",
+                  ),
+                ),
+              ).toMatchObject({ status: "error" })
+              expect(yield* exists(path.join(physical.path, "other.txt"))).toBe(false)
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Update File: member/new.txt\n*** Move to: member/moved.txt\n@@\n-after\n+after\n*** End Patch",
+                    "call-move",
+                  ),
+                ),
+              ).toMatchObject({ status: "error" })
+              expect(yield* exists(path.join(physical.path, "moved.txt"))).toBe(false)
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Add File: member/staged.txt\n+first\n*** Update File: member/staged.txt\n@@\n-first\n+second\n*** End Patch",
+                    "call-staged",
+                  ),
+                ),
+              ).toMatchObject({ status: "completed" })
+              expect(yield* Effect.promise(() => fs.readFile(path.join(physical.path, "staged.txt"), "utf8"))).toBe(
+                "second\n",
+              )
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Add File: member/mixed.txt\n+blocked\n*** Add File: outside.txt\n+blocked\n*** End Patch",
+                    "call-mixed",
+                  ),
+                ),
+              ).toMatchObject({ status: "error" })
+              expect(yield* exists(path.join(physical.path, "mixed.txt"))).toBe(false)
+              expect(yield* exists(path.join(logical.path, "outside.txt"))).toBe(false)
+              expect(
+                yield* executeTool(
+                  registry,
+                  call("*** Begin Patch\n*** Add File: member/.git/config\n+blocked\n*** End Patch", "call-git"),
+                ),
+              ).toMatchObject({ status: "error" })
+              expect(yield* exists(path.join(physical.path, ".git"))).toBe(false)
+            }),
+          logical.path,
+          true,
+        )
+      }),
+    ),
+  )
+
   it.live("registers and sequentially applies add, update, and delete hunks", () =>
     withTempDir((tmp) => {
       reset()
@@ -464,7 +619,10 @@ describe("PatchTool", () => {
         expect(yield* Effect.promise(() => fs.readFile(latin1))).toEqual(bytes)
         // Deleting does not rewrite the bytes, so it stays allowed.
         expect(
-          yield* executeTool(registry, call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch", "call-delete")),
+          yield* executeTool(
+            registry,
+            call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch", "call-delete"),
+          ),
         ).toMatchObject({ status: "completed" })
         expect(yield* exists(doomed)).toBe(false)
       }),
@@ -478,7 +636,9 @@ describe("PatchTool", () => {
         expect(
           yield* executeTool(
             registry,
-            call("*** Begin Patch\n*** Update File: same.txt\n*** Move to: Same.txt\n@@\n-before\n+after\n*** End Patch"),
+            call(
+              "*** Begin Patch\n*** Update File: same.txt\n*** Move to: Same.txt\n@@\n-before\n+after\n*** End Patch",
+            ),
           ),
         ).toMatchObject({ status: "completed" })
         expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual(["Same.txt"])
@@ -497,7 +657,9 @@ describe("PatchTool", () => {
         expect(
           yield* executeTool(
             registry,
-            call("*** Begin Patch\n*** Update File: Foo/a.txt\n*** Move to: foo/a.txt\n@@\n-before\n+after\n*** End Patch"),
+            call(
+              "*** Begin Patch\n*** Update File: Foo/a.txt\n*** Move to: foo/a.txt\n@@\n-before\n+after\n*** End Patch",
+            ),
           ),
         ).toMatchObject({ status: "completed" })
         expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "foo", "a.txt"), "utf8"))).toBe("after\n")
