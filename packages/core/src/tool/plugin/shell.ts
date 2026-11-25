@@ -27,7 +27,6 @@ import { toolFailure } from "../runtime.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
-const CODE_MODE_TIMEOUT_MS = 10 * 60 * 1_000
 // How long a call the user interrupted waits for its stopped command to exit before settling with the output so far.
 const INTERRUPT_WAIT = "500 millis"
 
@@ -49,16 +48,15 @@ const description = (shell?: string, codeMode = false) =>
     "Prefer dedicated tools over shell commands when possible.",
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
-    "Commands still running after their timeout move to the background.",
     // Code Mode has no background parameter.
-    ...(codeMode ? [] : ["Background commands return immediately, and you will be notified when they complete."]),
+    ...(codeMode
+      ? ["Commands run until they exit or their timeout stops them."]
+      : [
+          "Commands still running after their timeout move to the background.",
+          "Background commands return immediately, and you will be notified when they complete.",
+        ]),
     "The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
   ].join(" ")
-
-const timeoutInput = (foreground: number) =>
-  Schema.optionalKey(NonNegativeInt).annotate({
-    description: `Optional timeout in milliseconds (default ${foreground}). When it expires, a foreground command moves to the background and a background command is stopped.`,
-  })
 
 export const Input = Schema.Struct({
   command: Schema.String.annotate({ description: "Shell command string to execute" }),
@@ -66,7 +64,9 @@ export const Input = Schema.Struct({
     description:
       "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
   }),
-  timeout: timeoutInput(DEFAULT_TIMEOUT_MS),
+  timeout: Schema.optionalKey(NonNegativeInt).annotate({
+    description: `Optional timeout in milliseconds (default ${DEFAULT_TIMEOUT_MS}). When it expires, a foreground command moves to the background and a background command is stopped.`,
+  }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
       "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
@@ -75,7 +75,9 @@ export const Input = Schema.Struct({
 
 const CodeModeInput = Schema.Struct({
   ...Struct.omit(Input.fields, ["background"]),
-  timeout: timeoutInput(CODE_MODE_TIMEOUT_MS),
+  timeout: Schema.optionalKey(NonNegativeInt).annotate({
+    description: "Optional limit in milliseconds; the command is stopped when it expires.",
+  }),
 })
 
 const StructuredOutput = Schema.Struct({
@@ -90,10 +92,11 @@ const StructuredOutput = Schema.Struct({
   signal: Schema.optionalKey(Schema.String).annotate({ description: "The signal that ended the command, if any" }),
   killed: Schema.optionalKey(Schema.String).annotate({
     description:
-      "Why the command ended without an exit code, when the reason is known: the machine's worker restarted or lost the process, or the local process daemon stopped",
+      "Why the command ended without an exit code, when the reason is known: its timeout expired, the machine's worker restarted or lost the process, or the local process daemon stopped",
   }),
   outputPath: Schema.optionalKey(Schema.String).annotate({
-    description: "File with the full output, when output was truncated or the command is running in the background",
+    description:
+      "File with the full output, when output was truncated, its timeout stopped the command, or it is running in the background",
   }),
   pid: Schema.optionalKey(NonNegativeInt).annotate({
     description: "Process ID while the command is running in the background",
@@ -123,6 +126,9 @@ const toolResult = (output: Output, timeout?: number) => {
     output: {
       ...Struct.omit(output, ["exit", "status", "truncated", "timeout"]),
       exitCode: output.exit ?? null,
+      ...(output.timeout && output.killed === undefined
+        ? { killed: `Stopped when its timeout${timeout ? ` of ${timeout / 1_000} seconds` : ""} expired.` }
+        : {}),
     },
     content: resultMessages(output, timeout).map((text) => ({
       type: "text" as const,
@@ -206,7 +212,7 @@ const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: Shel
     ...ShellResult.output(result),
     status: "completed" as const,
     wallTimeSeconds: wallTimeSeconds(result.info.time, completed),
-    ...(result.capture.truncated ? { outputPath: result.info.file } : {}),
+    ...(result.capture.truncated || result.info.status === "timeout" ? { outputPath: result.info.file } : {}),
   }
 })
 
@@ -433,9 +439,11 @@ export const Plugin = {
           execute: (input, context) => {
             // Code Mode input has no background parameter.
             const background = "background" in input && input.background === true
-            // A foreground timeout of 0 falls back to the default, so a call can't block until the command exits.
-            const foreground = input.timeout || (context.codemode ? CODE_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
-            const timeout = background ? (input.timeout ?? 0) : foreground
+            // A background or Code Mode command's timeout stops it; in Code Mode none moves the command to the
+            // background, as the script's own timeout moves the whole script there instead.
+            const stops = background || context.codemode === true
+            // A direct call's foreground timeout of 0 falls back to the default, so it can't block until the command exits.
+            const timeout = stops ? (input.timeout ?? 0) : input.timeout || DEFAULT_TIMEOUT_MS
             let finalTimeout = timeout
             // Uninterruptible from spawning to blocking, so an interrupt cannot orphan a started command.
             return Effect.uninterruptibleMask((restore) =>
@@ -459,7 +467,7 @@ export const Plugin = {
                 // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the
                 // command and fails the call, and the command gets no job the session could move to the background or
                 // be told about.
-                const timeoutBackgrounds = !background && context.automation === undefined
+                const timeoutBackgrounds = !stops && context.automation === undefined
                 return yield* Effect.gen(function* () {
                   const workingDirectory = yield* currentWorkingDirectory
                   // The same default `Shell.create` gives the hooks, so `prepare` can tell whether one moved it.
@@ -501,7 +509,7 @@ export const Plugin = {
                         finalTimeout = yield* restore(
                           Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                         )
-                        // A foreground timeout moves the command to the background instead of stopping it.
+                        // A direct foreground timeout moves the command to the background instead of stopping it.
                         if (timeoutBackgrounds) invocation.timeout = 0
                       }),
                   )
@@ -532,7 +540,7 @@ export const Plugin = {
 
                   const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
                   const blocked =
-                    finalTimeout > 0
+                    timeoutBackgrounds && finalTimeout > 0
                       ? waiting.pipe(
                           Effect.timeoutOption(finalTimeout),
                           Effect.flatMap((result) =>
