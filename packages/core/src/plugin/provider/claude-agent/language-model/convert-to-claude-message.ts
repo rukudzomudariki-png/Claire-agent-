@@ -18,7 +18,7 @@ export function content(prompt: LanguageModelV3Prompt): ContentBlock[] {
         continue
       }
       if (part.type === "file") {
-        blocks.push(file(part))
+        blocks.push(history ? past(file(part)) : file(part))
         continue
       }
       if (part.type === "tool-call") {
@@ -47,6 +47,14 @@ function file(part: LanguageModelV3FilePart): ContentBlock {
     return { type: "image", source: { type: "base64", media_type: type, data: base64(part.data) } }
   }
   throw new Error(`Claude Code does not support ${type} attachments`)
+}
+
+// Claude Code treats an image block in a user message as one the user just pasted: it saves a copy and adds an
+// "[Image: source: ...]" line after the new prompt, so Claude takes an old image for a new attachment. An image inside a
+// document block reaches Claude as it is.
+function past(block: ContentBlock): ContentBlock {
+  if (block.type !== "image") return block
+  return { type: "document", source: { type: "content", content: [block] } }
 }
 
 function base64(data: string | Uint8Array) {
