@@ -350,8 +350,13 @@ export const dict = {
   "site.product.isNew": "{{name}} est nouveau. Ses mises à jour apparaîtront ici.",
   "site.extensions": "Extensions",
   "site.contents": "Sommaire",
+  "docs.nav.docs": "Documentation",
+  "docs.nav.build": "Développer",
+  "docs.nav.configure": "Configuration",
+  "docs.nav.plugins": "Extensions",
+  "docs.nav.client": "Client",
+  "docs.nav.workspace": "Espace de travail",
   "docs.section.overview": "Aperçu",
-  "docs.section.build": "Développer",
   "docs.lockup.sectionDocs": "Docs {{section}}",
   "docs.lockup.switchLabel": "{{name}}, changer de docs",
   "docs.lockup.home": "Accueil {{name}}",
@@ -388,6 +393,7 @@ export const dict = {
   "docs.callout.danger": "Danger",
   "docs.v1.markdownNote":
     "Ceci est la documentation d'OpenCode V1. La documentation actuelle, pour OpenCode V2, se trouve sur https://opencode.ai/docs/llms.txt.",
+  "docs.translation.missing": "Cette page n'est pas encore traduite. La version anglaise est affichée.",
   "site.companions": "Va parfaitement avec OpenCode",
   "site.notFound.title": "Page introuvable",
   "site.arcade.alt":

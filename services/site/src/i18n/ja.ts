@@ -342,8 +342,13 @@ export const dict = {
   "site.product.isNew": "{{name}}は新しい製品です。更新情報はここに表示されます。",
   "site.extensions": "拡張機能",
   "site.contents": "目次",
+  "docs.nav.docs": "ドキュメント",
+  "docs.nav.build": "開発",
+  "docs.nav.configure": "設定",
+  "docs.nav.plugins": "プラグイン",
+  "docs.nav.client": "クライアント",
+  "docs.nav.workspace": "ワークスペース",
   "docs.section.overview": "概要",
-  "docs.section.build": "開発",
   "docs.lockup.sectionDocs": "{{section}}ドキュメント",
   "docs.lockup.switchLabel": "{{name}}、ドキュメントを切り替え",
   "docs.lockup.home": "{{name}}ホーム",
@@ -380,6 +385,7 @@ export const dict = {
   "docs.callout.danger": "危険",
   "docs.v1.markdownNote":
     "これはOpenCode V1のドキュメントです。OpenCode V2の最新ドキュメントは https://opencode.ai/docs/llms.txt にあります。",
+  "docs.translation.missing": "このページはまだ翻訳されていません。英語版を表示しています。",
   "site.companions": "OpenCodeと相性抜群",
   "site.notFound.title": "ページが見つかりません",
   "site.arcade.alt":

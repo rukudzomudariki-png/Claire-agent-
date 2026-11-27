@@ -335,8 +335,13 @@ export const dict = {
   "site.product.isNew": "{{name}} — новинка. Його оновлення з'являться тут.",
   "site.extensions": "Розширення",
   "site.contents": "Зміст",
+  "docs.nav.docs": "Документація",
+  "docs.nav.build": "Розробка",
+  "docs.nav.configure": "Налаштування",
+  "docs.nav.plugins": "Плагіни",
+  "docs.nav.client": "Клієнт",
+  "docs.nav.workspace": "Робочий простір",
   "docs.section.overview": "Огляд",
-  "docs.section.build": "Розробка",
   "docs.lockup.sectionDocs": "Документація {{section}}",
   "docs.lockup.switchLabel": "{{name}}, змінити документацію",
   "docs.lockup.home": "{{name}}, головна",
@@ -373,6 +378,7 @@ export const dict = {
   "docs.callout.danger": "Небезпека",
   "docs.v1.markdownNote":
     "Це документація OpenCode V1. Актуальна документація для OpenCode V2 доступна за адресою https://opencode.ai/docs/llms.txt.",
+  "docs.translation.missing": "Цю сторінку ще не перекладено. Показано англійську версію.",
   "site.companions": "Чудово працює з OpenCode",
   "site.notFound.title": "Сторінку не знайдено",
   "site.arcade.alt":

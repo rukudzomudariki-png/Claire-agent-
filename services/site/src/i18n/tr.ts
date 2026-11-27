@@ -352,8 +352,13 @@ export const dict = {
   "site.product.isNew": "{{name}} yeni. Güncellemeleri burada görünecek.",
   "site.extensions": "Eklentiler",
   "site.contents": "İçindekiler",
+  "docs.nav.docs": "Belgeler",
+  "docs.nav.build": "Geliştirme",
+  "docs.nav.configure": "Yapılandırma",
+  "docs.nav.plugins": "Eklentiler",
+  "docs.nav.client": "İstemci",
+  "docs.nav.workspace": "Çalışma alanı",
   "docs.section.overview": "Genel bakış",
-  "docs.section.build": "Geliştirme",
   "docs.lockup.sectionDocs": "{{section}} dokümanları",
   "docs.lockup.switchLabel": "{{name}}, dokümanları değiştir",
   "docs.lockup.home": "{{name}} ana sayfası",
@@ -390,6 +395,7 @@ export const dict = {
   "docs.callout.danger": "Tehlike",
   "docs.v1.markdownNote":
     "Bunlar OpenCode V1 dokümanlarıdır. OpenCode V2 için güncel dokümanlar https://opencode.ai/docs/llms.txt adresinde.",
+  "docs.translation.missing": "Bu sayfa henüz çevrilmedi. İngilizce sürüm gösteriliyor.",
   "site.companions": "OpenCode ile harika çalışır",
   "site.notFound.title": "Sayfa bulunamadı",
   "site.arcade.alt":

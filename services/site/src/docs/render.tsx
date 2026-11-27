@@ -1,13 +1,15 @@
 import { renderToString } from "solid-js/web"
-import { docsSets, latestDocs, v1Docs, type DocsSet } from "./config"
-import { docsContent } from "./content"
+import type { Locale } from "~/lib/language"
+import { docsSets, latestDocs, latestDocsLocales, v1Docs, type DocsSet } from "./config"
+import { docsContent, docsTranslations } from "./content"
 import { DocsDocument, docsI18n } from "./document"
 import type { DocsAssets } from "./layouts/DocsLayout"
-import { docsHref } from "./lib/navigation"
+import { currentTranslation } from "./lib/heading-structure"
+import { docsHref, docsLocaleHref, docsSectionTitles, getDocsSection } from "./lib/navigation"
+import { renderSitemap } from "./lib/sitemap"
 import { latestHref, v1Href, v1Locales, v1Page, v1Section, v1Slug, type V1Locale } from "./lib/v1-navigation"
 
 export { renderLlmsTxt } from "./lib/llms"
-export { renderSitemap } from "./lib/sitemap"
 
 // The docs' renderer: script/build.ts prerenders every page with it, and the development server
 // renders on request (middleware.ts). The Worker never renders docs.
@@ -20,35 +22,120 @@ export const docsSlugs = Object.fromEntries(
   ]),
 ) as Record<DocsSet["id"], string[]>
 
+/** Every language the pages are prerendered in, by set: the latest docs' languages, and English for V1 (its slugs carry theirs). */
+export const docsPageLocales: Record<DocsSet["id"], readonly Locale[]> = { latest: latestDocsLocales, v1: ["en"] }
+
 /** A docs page as HTML, or undefined when there is no such page. */
-export async function renderDocsPage(set: DocsSet, slug: string, assets: DocsAssets) {
-  if (!docsSlugs[set.id].includes(slug)) return
-  const module = await docsContent.get(set.id)!.get(slug)?.()
-  const { locale, page } = v1Page(slug)
+export async function renderDocsPage(set: DocsSet, slug: string, assets: DocsAssets, locale: Locale = "en") {
+  if (!docsSlugs[set.id].includes(slug) || !docsPageLocales[set.id].includes(locale)) return
+  const english = await docsContent.get(set.id)!.get(slug)?.()
+  const translation =
+    set.id === "latest" && locale !== "en"
+      ? currentTranslation(await docsTranslations.get(locale)?.get(slug)?.())
+      : undefined
+  const module = translation ?? english
+  const translated = translation !== undefined || locale === "en"
+  const { locale: v1Locale, page } = v1Page(slug)
   const versions =
     set.id === "v1"
       ? { latest: latestHref(page, docsSlugs.latest), v1: docsHref(slug, v1Docs) }
-      : { latest: docsHref(slug, latestDocs), v1: v1Href(slug, docsSlugs.v1) }
+      : { latest: docsLocaleHref(slug, latestDocs, locale), v1: v1Href(slug, docsSlugs.v1) }
   const v1 =
     set.id === "v1"
       ? {
-          locale,
-          section: v1Section(locale, await v1Titles(locale)),
+          locale: v1Locale,
+          section: v1Section(v1Locale, await v1Titles(v1Locale)),
           languages: languages(page),
           anchor: anchor(slug, await v1Ids()),
         }
       : undefined
+  const alternates = set.id === "latest" ? await translatedLocales(slug) : []
+  const section = v1?.section ?? (await localizedSection(slug, locale))
   return renderToString(() => (
-    <DocsDocument set={set} slug={slug} module={module} assets={assets} versions={versions} v1={v1} />
+    <DocsDocument
+      set={set}
+      slug={slug}
+      module={module}
+      assets={assets}
+      locale={set.id === "latest" ? locale : "en"}
+      translated={translated}
+      alternates={alternates}
+      section={section}
+      versions={versions}
+      v1={v1}
+    />
   ))
 }
 
 /**
- * A content page's Markdown twin, or undefined when it has none. A V1 page's says under its title, in
- * its language, that it's the V1 docs and where the latest are.
+ * The current section in the page's language: UI labels from `docs.nav.*`, and each page's title
+ * from its current translation's frontmatter. Untranslated or stale pages keep the English
+ * navigation title; only translated pages load their module here.
  */
-export async function renderDocsMarkdown(set: DocsSet, slug: string) {
-  const markdown = (await docsContent.get(set.id)!.get(slug)?.())?.markdown
+async function localizedSection(slug: string, locale: Locale) {
+  const section = getDocsSection(slug)
+  const titles = new Map<string, string>()
+  if (locale !== "en") {
+    const slugs = [
+      ...new Set(section.groups.flatMap((group) => group.items.filter((item) => !item.href).map((item) => item.slug))),
+    ]
+    const found = await Promise.all(slugs.map(async (item) => [item, await translatedTitle(item, locale)] as const))
+    for (const [item, title] of found) if (title) titles.set(item, title)
+  }
+  return docsSectionTitles(section, titles, (key) => docsI18n(locale).t(key))
+}
+
+const translatedTitleCache = new Map<string, Promise<string | undefined>>()
+function translatedTitle(slug: string, locale: Locale) {
+  const key = `${locale}/${slug}`
+  const known = translatedTitleCache.get(key)
+  if (known) return known
+  const promise = (async () => {
+    const module = currentTranslation(await docsTranslations.get(locale)?.get(slug)?.())
+    return module?.frontmatter.title
+  })()
+  translatedTitleCache.set(key, promise)
+  return promise
+}
+
+/**
+ * The languages whose translation of a page is current: its file exists and its headings still
+ * match the English page's (a stale translation is served as the English fallback, like a missing
+ * one, and stays out of hreflang and the sitemap). Loaded once per page.
+ */
+const currentTranslations = new Map<string, Promise<Locale[]>>()
+function translatedLocales(slug: string) {
+  const known = currentTranslations.get(slug)
+  if (known) return known
+  const promise = Promise.all(
+    [...docsTranslations].map(async ([locale, pages]) => {
+      const load = pages.get(slug)
+      if (!load) return
+      return currentTranslation(await load()) ? locale : undefined
+    }),
+  ).then((locales) => locales.filter((locale): locale is Locale => locale !== undefined))
+  currentTranslations.set(slug, promise)
+  return promise
+}
+
+/** The latest docs' sitemap, with only the translations that are current (lib/sitemap.ts). */
+export async function renderDocsSitemap(site: URL) {
+  const translated = new Map<string, Locale[]>()
+  for (const slug of docsSlugs.latest) translated.set(slug, await translatedLocales(slug))
+  return renderSitemap(site, translated)
+}
+
+/**
+ * A content page's Markdown twin, or undefined when it has none. A translated page serves its own
+ * Markdown; a language without a translation serves the English page's. A V1 page's says under its
+ * title, in its language, that it's the V1 docs and where the latest are.
+ */
+export async function renderDocsMarkdown(set: DocsSet, slug: string, locale: Locale = "en") {
+  const translation =
+    set.id === "latest" && locale !== "en"
+      ? currentTranslation(await docsTranslations.get(locale)?.get(slug)?.())
+      : undefined
+  const markdown = (translation ?? (await docsContent.get(set.id)!.get(slug)?.()))?.markdown
   if (set.id !== "v1" || markdown === undefined) return markdown
   const note = docsI18n(v1Page(slug).locale).t("docs.v1.markdownNote")
   return markdown.replace(/\n\n/, `\n\n> ${note}\n\n`)

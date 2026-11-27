@@ -350,8 +350,13 @@ export const dict = {
   "site.product.isNew": "{{name}} er ny. Opdateringerne vises her.",
   "site.extensions": "Udvidelser",
   "site.contents": "Indhold",
+  "docs.nav.docs": "Dokumentation",
+  "docs.nav.build": "Byg",
+  "docs.nav.configure": "Konfiguration",
+  "docs.nav.plugins": "Udvidelser",
+  "docs.nav.client": "Klient",
+  "docs.nav.workspace": "Arbejdsområde",
   "docs.section.overview": "Oversigt",
-  "docs.section.build": "Byg",
   "docs.lockup.sectionDocs": "{{section}}-docs",
   "docs.lockup.switchLabel": "{{name}}, skift docs",
   "docs.lockup.home": "{{name}}-forside",
@@ -388,6 +393,7 @@ export const dict = {
   "docs.callout.danger": "Fare",
   "docs.v1.markdownNote":
     "Dette er dokumentationen til OpenCode V1. Den nyeste dokumentation, til OpenCode V2, findes på https://opencode.ai/docs/llms.txt.",
+  "docs.translation.missing": "Denne side er ikke oversat endnu. Den engelske version vises.",
   "site.companions": "Fungerer godt sammen med OpenCode",
   "site.notFound.title": "Siden blev ikke fundet",
   "site.arcade.alt":
