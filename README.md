@@ -1,18 +1,9 @@
 <p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset="packages/console/app/src/asset/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="packages/console/app/src/asset/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
-      <img src="packages/console/app/src/asset/logo-ornate-light.svg" alt="OpenCode logo">
-    </picture>
+  <a href="https://github.com/rukudzomudariki-png/Claire-agent-">
+    <img src="assets/branding/claire-banner.svg" alt="Claire" width="440" height="64">
   </a>
 </p>
-<p align="center">The open source AI coding agent.</p>
-<p align="center">
-  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
-  <a href="https://www.npmjs.com/package/opencode-ai"><img alt="npm" src="https://img.shields.io/npm/v/opencode-ai?style=flat-square" /></a>
-  <a href="https://github.com/anomalyco/opencode/actions/workflows/publish.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/publish.yml?style=flat-square&branch=dev" /></a>
-</p>
+<p align="center">Claire — an open-source AI coding agent.</p>
 
 <p align="center">
   <a href="README.md">English</a> |
@@ -39,91 +30,122 @@
   <a href="README.vi.md">Tiếng Việt</a>
 </p>
 
-[![OpenCode Terminal UI](packages/web/src/assets/lander/screenshot.png)](https://opencode.ai)
-
 ---
 
-### Installation
+## About
+
+Claire is an open-source AI coding agent. It is built from the OpenCode codebase and is being developed as its own product under the name Claire.
+
+Claire is not OpenCode, and it is not Hermes Agent. OpenCode remains the upstream technical foundation; Claire is the product identity being developed on top of it.
+
+## Project status and technical foundation
+
+- **Product:** Claire — open-source AI coding agent
+- **Technical foundation:** OpenCode codebase
+- **Repository:** https://github.com/rukudzomudariki-png/Claire-agent-
+- **License:** MIT
+
+Claire is in active development. Development currently takes place from source; Claire does not yet have independent distribution infrastructure (no published package, release channel, or download site).
+
+## Capabilities
+
+Claire provides the following capabilities, as implemented in the codebase:
+
+- AI-powered chat coding agent (command-line and web interfaces)
+- Built-in agents: `build` (full-access development) and `plan` (read-only analysis), plus a `general` subagent
+- Desktop application (Electron)
+- Web application (Solid)
+- Console application (SolidStart)
+- Stats site
+- Slack bot integration
+- GitHub Action integration
+- Visual Studio Code extension
+- Extensible plugin system (Effect and Promise APIs)
+- Support for multiple LLM providers (OpenAI, Anthropic, Gemini, Amazon Bedrock, Azure OpenAI, and OpenAI-compatible endpoints)
+- Client SDKs (`@opencode-ai/client`, `@opencode-ai/sdk-next`) and LLM core (`@opencode-ai/llm`)
+
+## Architecture at a high level
+
+Claire is organized into workspace-scoped packages:
+
+- `packages/opencode` — V1 implementation (session, LLM, control plane)
+- `packages/core`, `packages/cli`, `packages/tui` — V2 implementation (Effect-based)
+- `packages/app` — web application
+- `packages/console/app` — console application
+- `packages/desktop` — Electron desktop application
+- `packages/stats` — stats site
+- `packages/slack` — Slack bot integration
+- `packages/llm` — LLM core
+- `packages/client`, `packages/sdk-next` — client SDKs
+- `packages/plugin` — plugin system
+
+Sessions, model resolution, tool registry, permissions, and filesystem locations are scoped to a running session. The V2 architecture keeps durable prompt admission separate from model execution.
+
+## Installation
+
+Claire has no published package or download site. Develop from source:
 
 ```bash
-# YOLO
-curl -fsSL https://opencode.ai/install | bash
-
-# Package managers
-npm i -g opencode-ai@latest        # or bun/pnpm/yarn
-scoop install opencode             # Windows
-choco install opencode             # Windows
-brew install anomalyco/tap/opencode # macOS and Linux (recommended, always up to date)
-brew install opencode              # macOS and Linux (official brew formula, updated less)
-sudo pacman -S opencode            # Arch Linux (Stable)
-paru -S opencode-bin               # Arch Linux (Latest from AUR)
-mise use -g opencode               # Any OS
-nix run nixpkgs#opencode           # or github:anomalyco/opencode for latest dev branch
+git clone https://github.com/rukudzomudariki-png/Claire-agent-.git
+cd Claire-agent-
+bun install
+bun run dev
 ```
 
-> [!TIP]
-> Remove versions older than 0.1.x before installing.
+The `dev` script runs the CLI from `packages/cli`. Other dev entrypoints:
 
-### Desktop App (BETA)
+- `bun run dev:desktop` — desktop application
+- `bun run dev:web` — web application
+- `bun run dev:console` — console application
 
-OpenCode is also available as a desktop application. Download directly from the [releases page](https://github.com/anomalyco/opencode/releases) or [opencode.ai/download](https://opencode.ai/download).
+## Build and test
 
-| Platform              | Download                           |
-| --------------------- | ---------------------------------- |
-| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
-| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
-| Windows               | `opencode-desktop-windows-x64.exe` |
-| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
+Build and test instructions are per-package. Run from the package directory:
 
 ```bash
-# macOS (Homebrew)
-brew install --cask opencode-desktop
-# Windows (Scoop)
-scoop bucket add extras; scoop install extras/opencode-desktop
+# Typecheck (from the repository root)
+bun run typecheck
+
+# Lint
+bun run lint
+
+# Build the web application
+bun --cwd packages/app run build
+
+# Build and package the desktop application
+bun --cwd packages/desktop run build
+bun --cwd packages/desktop run package
 ```
 
-#### Installation Directory
-
-The install script respects the following priority order for the installation path:
-
-1. `$OPENCODE_INSTALL_DIR` - Custom installation directory
-2. `$XDG_BIN_DIR` - XDG Base Directory Specification compliant path
-3. `$HOME/bin` - Standard user binary directory (if it exists or can be created)
-4. `$HOME/.opencode/bin` - Default fallback
+Tests must be run from individual package directories, not the repository root:
 
 ```bash
-# Examples
-OPENCODE_INSTALL_DIR=/usr/local/bin curl -fsSL https://opencode.ai/install | bash
-XDG_BIN_DIR=$HOME/.local/bin curl -fsSL https://opencode.ai/install | bash
+bun --cwd packages/app run test
 ```
 
-### Agents
+## Desktop application
 
-OpenCode includes two built-in agents you can switch between with the `Tab` key.
+Claire includes an Electron desktop application (`packages/desktop`). It is developed and distributed from source in this stage; there is no standalone download yet.
 
-- **build** - Default, full-access agent for development work
-- **plan** - Read-only agent for analysis and code exploration
-  - Denies file edits by default
-  - Asks permission before running bash commands
-  - Ideal for exploring unfamiliar codebases or planning changes
+## Documentation
 
-Also included is a **general** subagent for complex searches and multistep tasks.
-This is used internally and can be invoked using `@general` in messages.
+Documentation that exists in this repository:
 
-Learn more about [agents](https://opencode.ai/docs/agents).
+- [Contributing](./CONTRIBUTING.md)
+- [Security](./SECURITY.md)
 
-### Documentation
+There is no separate published documentation site for Claire yet. Package-level details live in each package's `README.md` and `AGENTS.md` files.
 
-For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/docs).
+## Contributing
 
-### Contributing
+If you're interested in contributing to Claire, please read [CONTRIBUTING.md](./CONTRIBUTING.md) before submitting a pull request.
 
-If you're interested in contributing to OpenCode, please read our [contributing docs](./CONTRIBUTING.md) before submitting a pull request.
+## Upstream attribution and license
 
-### Building on OpenCode
+Claire is built from the OpenCode codebase. It is not written entirely from scratch, and this repository makes no claim to the contrary.
 
-If you are working on a project that's related to OpenCode and is using "opencode" as part of its name, for example "opencode-dashboard" or "opencode-mobile", please add a note to your README to clarify that it is not built by the OpenCode team and is not affiliated with us in any way.
+- Copyright notices and the MIT [LICENSE](./LICENSE) remain intact.
+- Third-party notices and legally required references to upstream components are preserved.
+- Package names, imports, environment variables, APIs, and internal configuration keys that reference "opencode" are retained because they are required by the current implementation.
 
----
-
-**Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+The product identity is Claire; OpenCode is acknowledged as the upstream technical foundation.

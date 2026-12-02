@@ -1,6 +1,6 @@
-# OpenCode Desktop
+# Claire Desktop
 
-The OpenCode Desktop app, built with Electron.
+The Claire Desktop app, built with Electron.
 
 ## Development
 
